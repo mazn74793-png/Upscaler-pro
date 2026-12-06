@@ -1,0 +1,6 @@
+{
+  "name": "PixelPress — استوديو رفع الجودة وتجهيز الطباعة",
+  "description": "رفع جودة الصور حتى 16 ضعف للطباعة مع إزالة الخلفية وتجهيز الـ CMYK والـ DPI وعلامات القص بسرعة فائقة وبدون تسجيل دخول.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
