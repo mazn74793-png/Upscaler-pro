@@ -1,11 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Clipboard,
   Columns2,
+  Copy,
+  Download,
   Eraser,
   Globe,
   Hand,
   Maximize2,
   Paintbrush,
+  Scissors,
+  Trash2,
   Upload,
   Wand2,
   ZoomIn,
@@ -25,6 +30,8 @@ interface CanvasStageProps {
   activeSampleId: string | null;
   onSelectSample: (sampleId: string) => void;
   onFileUpload: (file: File) => void;
+  onClearImage: () => void;
+  uploadError: string | null;
   compareEnabled: boolean;
   onToggleCompare: () => void;
   toolMode: CanvasToolMode;
@@ -46,7 +53,12 @@ interface CanvasStageProps {
   printMetrics: PrintMetrics;
   isProcessingAi: boolean;
   aiProgressLabel: string;
+  onOpenExport: () => void;
+  onQuickExportPng: () => void;
+  onQuickCutout: () => void;
 }
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|svg|avif|ico)$/i;
 
 export const CanvasStage: React.FC<CanvasStageProps> = ({
   lang,
@@ -56,6 +68,8 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   activeSampleId,
   onSelectSample,
   onFileUpload,
+  onClearImage,
+  uploadError,
   compareEnabled,
   onToggleCompare,
   toolMode,
@@ -77,6 +91,9 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   printMetrics,
   isProcessingAi,
   aiProgressLabel,
+  onOpenExport,
+  onQuickExportPng,
+  onQuickCutout,
 }) => {
   const isAr = lang === 'ar';
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -93,12 +110,22 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   const [isPainting, setIsPainting] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
   const panStartRef = useRef<{ x: number; y: number; px: number; py: number }>({
     x: 0,
     y: 0,
     px: 0,
     py: 0,
   });
+
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+    window.setTimeout(() => {
+      setToastMsg((prev) => (prev === msg ? null : prev));
+    }, 2400);
+  };
 
   // Paint canvases onto visible display canvases whenever source updates
   useEffect(() => {
@@ -125,11 +152,26 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     }
   }, [originalCanvas]);
 
-  // Reset pan/zoom when image changes dimensions significantly
+  // Reset pan/zoom when image changes
   useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
   }, [origWidth, origHeight, activeSampleId]);
+
+  // Close context menu on any outside click or Escape
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
 
   const getNormalizedCoords = (clientX: number, clientY: number) => {
     if (!frameRef.current) return null;
@@ -142,7 +184,10 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (isDraggingSplit) return;
+    // Only handle primary left click; never hijack right-click (button === 2)
+    if (e.button !== 0) return;
+    setContextMenu(null);
+    if (isDraggingSplit || !processedCanvas) return;
 
     if (toolMode === 'wand') {
       const coords = getNormalizedCoords(e.clientX, e.clientY);
@@ -201,6 +246,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (!processedCanvas) return;
     e.preventDefault();
     const delta = e.deltaY < 0 ? 1.15 : 0.87;
     setZoom((z) => Math.min(8, Math.max(0.25, Number((z * delta).toFixed(2)))));
@@ -210,8 +256,64 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
     e.preventDefault();
     setIsDragOver(false);
     const file = e.dataTransfer.files?.[0];
-    if (file && file.type.startsWith('image/')) {
+    if (file && (file.type.startsWith('image/') || IMAGE_EXT_RE.test(file.name))) {
       onFileUpload(file);
+    } else if (file) {
+      showToast(
+        isAr ? 'الملف المسحوب ليس صورة صالحة (PNG / JPG / WebP)' : 'Please drop a valid image file'
+      );
+    }
+  };
+
+  const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    if (!stageRef.current) return;
+    const rect = stageRef.current.getBoundingClientRect();
+    const menuW = 220;
+    const menuH = 290;
+    const rawX = e.clientX - rect.left;
+    const rawY = e.clientY - rect.top;
+    const clampedX = Math.min(Math.max(8, rawX), Math.max(8, rect.width - menuW - 8));
+    const clampedY = Math.min(Math.max(8, rawY), Math.max(8, rect.height - menuH - 8));
+    setContextMenu({ x: clampedX, y: clampedY });
+  };
+
+  const handleCopyProcessedImage = async () => {
+    if (!processedCanvas) return;
+    try {
+      const blob = await new Promise<Blob | null>((resolve) =>
+        processedCanvas.toBlob(resolve, 'image/png')
+      );
+      if (blob && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        showToast(isAr ? 'تم نسخ الصورة المعالجة إلى الحافظة' : 'Copied enhanced image');
+      }
+    } catch {
+      showToast(
+        isAr ? 'تعذر النسخ التلقائي — استخدم حفظ PNG' : 'Clipboard copy blocked — use Save PNG'
+      );
+    }
+  };
+
+  const handlePasteFromClipboard = async () => {
+    try {
+      if (!navigator.clipboard?.read) {
+        showToast(isAr ? 'اضغط Ctrl+V للصق الصورة مباشرة' : 'Press Ctrl+V to paste an image');
+        return;
+      }
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imgType = item.types.find((t) => t.startsWith('image/'));
+        if (imgType) {
+          const blob = await item.getType(imgType);
+          const file = new File([blob], 'pasted-image.png', { type: imgType });
+          onFileUpload(file);
+          return;
+        }
+      }
+      showToast(isAr ? 'لا توجد صورة منسوخة في الحافظة حالياً' : 'No image found in clipboard');
+    } catch {
+      showToast(isAr ? 'اضغط Ctrl+V للصق الصورة مباشرة' : 'Press Ctrl+V to paste an image');
     }
   };
 
@@ -240,28 +342,42 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
 
   return (
     <section className="flex-1 flex flex-col min-w-0 bg-[#0B0D10] relative">
-      {/* Workspace Toolbar (inside stage, separate from top header contract) */}
+      {/* Hidden accessible file input associated with native <label> */}
+      <input
+        id="studio-upload-input"
+        ref={fileInputRef}
+        type="file"
+        accept="image/*,.png,.jpg,.jpeg,.webp,.gif,.bmp,.svg"
+        className="sr-only"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) onFileUpload(f);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Workspace Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-[#111419] border-b border-white/8">
         <div className="flex items-center gap-2 flex-wrap">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) onFileUpload(f);
-              e.target.value = '';
-            }}
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="flex items-center gap-2 px-3.5 py-2 text-xs font-semibold bg-white/8 hover:bg-white/14 text-slate-100 border border-white/10 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          <label
+            htmlFor="studio-upload-input"
+            className="flex items-center gap-2 px-3.5 py-2 text-xs font-semibold bg-sky-600/20 hover:bg-sky-600/30 text-sky-200 border border-sky-400/40 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <Upload className="w-3.5 h-3.5 text-sky-400" />
-            <span>{isAr ? 'رفع صورة' : 'Upload Image'}</span>
-          </button>
+            <span>{isAr ? 'رفع صورة من جهازك' : 'Upload Image'}</span>
+          </label>
+
+          {processedCanvas && (
+            <button
+              type="button"
+              onClick={onClearImage}
+              title={isAr ? 'إزالة الصورة الحالية وفتح مساحة رفع فارغة' : 'Clear current image'}
+              className="flex items-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#181C24] hover:bg-rose-500/15 text-slate-300 hover:text-rose-300 border border-white/10 hover:border-rose-400/40 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{isAr ? 'إغلاق الصورة' : 'Clear'}</span>
+            </button>
+          )}
 
           <div className="h-5 w-px bg-white/10 mx-1 hidden sm:block" />
 
@@ -398,6 +514,13 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         </div>
       </div>
 
+      {/* Upload error alert */}
+      {uploadError && (
+        <div className="px-4 py-2 bg-rose-500/15 border-b border-rose-500/30 text-xs text-rose-200 text-center">
+          {uploadError}
+        </div>
+      )}
+
       {/* Interactive Darkroom Canvas Stage */}
       <div
         ref={stageRef}
@@ -409,6 +532,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           handlePointerUp();
         }}
         onWheel={handleWheel}
+        onContextMenu={handleContextMenu}
         onDragOver={(e) => {
           e.preventDefault();
           setIsDragOver(true);
@@ -416,13 +540,15 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         onDragLeave={() => setIsDragOver(false)}
         onDrop={handleDrop}
         className={`flex-1 relative overflow-hidden flex items-center justify-center select-none ${
-          toolMode === 'pan'
-            ? isPanning
-              ? 'cursor-grabbing'
-              : 'cursor-grab'
-            : toolMode === 'wand'
-              ? 'cursor-crosshair'
-              : 'cursor-none'
+          !processedCanvas
+            ? 'cursor-default'
+            : toolMode === 'pan'
+              ? isPanning
+                ? 'cursor-grabbing'
+                : 'cursor-grab'
+              : toolMode === 'wand'
+                ? 'cursor-crosshair'
+                : 'cursor-none'
         }`}
       >
         {/* Subtle calibration grid behind artwork */}
@@ -435,7 +561,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           }}
         />
 
-        {/* Transformable artwork frame */}
+        {/* Transformable artwork frame or clean Upload Dropzone */}
         {processedCanvas ? (
           <div
             ref={frameRef}
@@ -471,6 +597,7 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             {compareEnabled && (
               <div
                 onPointerDown={(e) => {
+                  if (e.button !== 0) return;
                   e.stopPropagation();
                   setIsDraggingSplit(true);
                 }}
@@ -490,16 +617,23 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
             )}
           </div>
         ) : (
-          <div className="text-center p-10 border border-dashed border-white/15 rounded-xl max-w-md">
-            <Upload className="w-8 h-8 text-sky-400 mx-auto mb-3" />
-            <p className="text-sm font-medium text-slate-200">
-              {isAr ? 'اسحب أي صورة هنا أو اختر من جهازك' : 'Drop an image here or upload'}
-            </p>
-            <p className="text-xs text-slate-400 mt-1">
-              {isAr
-                ? 'تكبير فوري حتى 16 ضعف للطباعة مع إزالة الخلفية بدون تسجيل دخول'
-                : 'Instant up to 16x print upscaling & background removal'}
-            </p>
+          <div className="relative z-10 w-full max-w-lg mx-4">
+            <label
+              htmlFor="studio-upload-input"
+              className="block text-center p-10 bg-[#13161C] hover:bg-[#171B22] border-2 border-dashed border-white/20 hover:border-sky-400/70 rounded-2xl transition-colors cursor-pointer"
+            >
+              <Upload className="w-10 h-10 text-sky-400 mx-auto mb-3" />
+              <p className="text-base font-semibold text-slate-100">
+                {isAr
+                  ? 'اضغط هنا لاختيار صورة أو اسحبها وأفلتها'
+                  : 'Click to choose an image or drag & drop'}
+              </p>
+              <p className="text-xs text-slate-400 mt-2 leading-relaxed">
+                {isAr
+                  ? 'يمكنك أيضاً الضغط على Ctrl+V للصق صورة مباشرة من الحافظة · يدعم PNG / JPG / WebP'
+                  : 'You can also press Ctrl+V to paste directly from clipboard · PNG / JPG / WebP'}
+              </p>
+            </label>
           </div>
         )}
 
@@ -525,8 +659,125 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
           </div>
         )}
 
+        {/* Right-Click Studio Context Menu */}
+        {contextMenu && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+            style={{ left: contextMenu.x, top: contextMenu.y }}
+            className="absolute z-40 w-56 bg-[#151921] border border-white/15 rounded-xl shadow-2xl py-1.5 text-xs text-slate-200"
+          >
+            {processedCanvas && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    handleCopyProcessedImage();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2 hover:bg-white/8 text-start transition-colors cursor-pointer"
+                >
+                  <Copy className="w-3.5 h-3.5 text-sky-400" />
+                  <span>{isAr ? 'نسخ الصورة المعالجة' : 'Copy Enhanced Image'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    onQuickExportPng();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2 hover:bg-white/8 text-start transition-colors cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>{isAr ? 'حفظ سريع PNG (300 DPI)' : 'Quick Save PNG'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    onOpenExport();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2 hover:bg-white/8 text-start transition-colors cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-amber-400" />
+                  <span>{isAr ? 'خيارات التصدير للطباعة...' : 'Print Export Options...'}</span>
+                </button>
+                <div className="my-1 h-px bg-white/8" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    onQuickCutout();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2 hover:bg-white/8 text-start transition-colors cursor-pointer"
+                >
+                  <Scissors className="w-3.5 h-3.5 text-sky-400" />
+                  <span>{isAr ? 'إزالة الخلفية الموحدة فوراً' : 'Quick Remove Background'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    setZoom(1);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2 hover:bg-white/8 text-start transition-colors cursor-pointer"
+                >
+                  <Maximize2 className="w-3.5 h-3.5 text-slate-400" />
+                  <span>{isAr ? 'إعادة ضبط التكبير والموقع' : 'Reset Zoom & Position'}</span>
+                </button>
+                <div className="my-1 h-px bg-white/8" />
+              </>
+            )}
+
+            <label
+              htmlFor="studio-upload-input"
+              onClick={() => setContextMenu(null)}
+              className="w-full flex items-center gap-2.5 px-3.5 py-2 hover:bg-white/8 text-start transition-colors cursor-pointer"
+            >
+              <Upload className="w-3.5 h-3.5 text-sky-400" />
+              <span>{isAr ? 'رفع صورة من الجهاز' : 'Upload New Image'}</span>
+            </label>
+            <button
+              type="button"
+              onClick={() => {
+                setContextMenu(null);
+                handlePasteFromClipboard();
+              }}
+              className="w-full flex items-center gap-2.5 px-3.5 py-2 hover:bg-white/8 text-start transition-colors cursor-pointer"
+            >
+              <Clipboard className="w-3.5 h-3.5 text-slate-400" />
+              <span>{isAr ? 'لصق صورة (Ctrl+V)' : 'Paste Image (Ctrl+V)'}</span>
+            </button>
+
+            {processedCanvas && (
+              <>
+                <div className="my-1 h-px bg-white/8" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    onClearImage();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2 hover:bg-rose-500/15 text-rose-300 text-start transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'إغلاق الصورة الحالية' : 'Close Current Image'}</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Action Toast */}
+        {toastMsg && (
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-lg bg-[#181D26] border border-white/15 text-xs font-medium text-slate-100 shadow-xl pointer-events-none">
+            {toastMsg}
+          </div>
+        )}
+
         {/* Brush preview cursor */}
-        {cursorPos && (toolMode === 'erase' || toolMode === 'restore') && (
+        {cursorPos && processedCanvas && (toolMode === 'erase' || toolMode === 'restore') && (
           <div
             className={`pointer-events-none absolute rounded-full border-2 z-30 -translate-x-1/2 -translate-y-1/2 ${
               toolMode === 'erase' ? 'border-rose-400 bg-rose-500/15' : 'border-emerald-400 bg-emerald-500/15'
@@ -541,27 +792,37 @@ export const CanvasStage: React.FC<CanvasStageProps> = ({
         )}
       </div>
 
-      {/* Bottom Clean Metadata Strip (Zero Pills, Tabular Numerals) */}
+      {/* Bottom Clean Metadata Strip */}
       <div className="px-4 py-2.5 bg-[#111419] border-t border-white/8 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-400">
-        <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums" dir="ltr">
-          <span>
-            {origWidth} × {origHeight} px
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="text-slate-100 font-medium">
-            {targetWidth} × {targetHeight} px ({effectiveScale}x)
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>
-            {printMetrics.widthCm.toFixed(1)} × {printMetrics.heightCm.toFixed(1)} cm @ {dpi} DPI
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>{elapsedMs} ms</span>
-        </div>
+        {processedCanvas ? (
+          <>
+            <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums" dir="ltr">
+              <span>
+                {origWidth} × {origHeight} px
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="text-slate-100 font-medium">
+                {targetWidth} × {targetHeight} px ({effectiveScale}x)
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {printMetrics.widthCm.toFixed(1)} × {printMetrics.heightCm.toFixed(1)} cm @ {dpi} DPI
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{elapsedMs} ms</span>
+            </div>
 
-        <div className={`text-xs font-medium ${statusColor} whitespace-nowrap`}>
-          {statusLabel} ({printMetrics.effectiveDpiForPreset} DPI)
-        </div>
+            <div className={`text-xs font-medium ${statusColor} whitespace-nowrap`}>
+              {statusLabel} ({printMetrics.effectiveDpiForPreset} DPI)
+            </div>
+          </>
+        ) : (
+          <div className="text-xs text-slate-400">
+            {isAr
+              ? 'ارفع صورة من جهازك أو الصقها بـ Ctrl+V أو اختر إحدى العينات من الأعلى للبدء.'
+              : 'Upload an image, paste with Ctrl+V, or pick a sample above to start.'}
+          </div>
+        )}
       </div>
     </section>
   );

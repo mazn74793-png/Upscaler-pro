@@ -89,6 +89,7 @@ export default function App() {
 
   const [exportOpen, setExportOpen] = useState<boolean>(false);
   const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const isAr = lang === 'ar';
 
@@ -103,15 +104,33 @@ export default function App() {
   }, []);
 
   const loadImageUrl = useCallback(
-    (url: string, name: string, profileOverride?: UpscaleSettings['profile']) => {
+    (
+      url: string,
+      name: string,
+      profileOverride?: UpscaleSettings['profile'],
+      revokeAfterLoad = false
+    ) => {
+      setUploadError(null);
       const img = new Image();
-      img.crossOrigin = 'anonymous';
+      if (!url.startsWith('blob:') && !url.startsWith('data:')) {
+        img.crossOrigin = 'anonymous';
+      }
       img.onload = () => {
         const c = document.createElement('canvas');
-        c.width = img.naturalWidth;
-        c.height = img.naturalHeight;
-        const ctx = c.getContext('2d')!;
+        c.width = img.naturalWidth || img.width;
+        c.height = img.naturalHeight || img.height;
+        const ctx = c.getContext('2d');
+        if (!ctx || c.width === 0 || c.height === 0) {
+          setUploadError(
+            lang === 'ar'
+              ? 'تعذر قراءة أبعاد هذه الصورة. جرب صيغة PNG أو JPG أو WebP.'
+              : 'Could not decode image dimensions. Try PNG, JPG, or WebP.'
+          );
+          if (revokeAfterLoad) URL.revokeObjectURL(url);
+          return;
+        }
         ctx.drawImage(img, 0, 0);
+        if (revokeAfterLoad) URL.revokeObjectURL(url);
 
         setSourceCanvas(c);
         setOrigDims({ w: c.width, h: c.height });
@@ -126,9 +145,17 @@ export default function App() {
           setUpscaleSettings((prev) => ({ ...prev, profile: profileOverride }));
         }
       };
+      img.onerror = () => {
+        if (revokeAfterLoad) URL.revokeObjectURL(url);
+        setUploadError(
+          lang === 'ar'
+            ? 'صيغة الملف غير مدعومة في المتصفح. يرجى استخدام PNG أو JPG أو WebP.'
+            : 'Unsupported image format. Please use PNG, JPG, or WebP.'
+        );
+      };
       img.src = url;
     },
-    []
+    [lang]
   );
 
   // Load initial sample on mount so studio is immediately interactive
@@ -144,16 +171,47 @@ export default function App() {
     loadImageUrl(found.src, found.id, found.recommendedProfile);
   };
 
-  const handleFileUpload = (file: File) => {
+  const handleFileUpload = useCallback(
+    (file: File) => {
+      setActiveSampleId(null);
+      const blobUrl = URL.createObjectURL(file);
+      loadImageUrl(blobUrl, file.name, undefined, true);
+    },
+    [loadImageUrl]
+  );
+
+  const handleClearImage = useCallback(() => {
+    setSourceCanvas(null);
+    setOrigDims({ w: 0, h: 0 });
     setActiveSampleId(null);
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        loadImageUrl(reader.result, file.name);
+    setAlphaMask(null);
+    undoStackRef.current = [];
+    setUndoCount(0);
+    setAiError(null);
+    setUploadError(null);
+    setToolMode('pan');
+    setBgSettings((prev) => ({ ...prev, enabled: false }));
+  }, []);
+
+  // Support Ctrl+V / Cmd+V image paste anywhere in the studio
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].type.startsWith('image/')) {
+          const blob = items[i].getAsFile();
+          if (blob) {
+            e.preventDefault();
+            handleFileUpload(blob);
+            return;
+          }
+        }
       }
     };
-    reader.readAsDataURL(file);
-  };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [handleFileUpload]);
 
   // Compute full target dimensions (up to 16x within safe GPU limits)
   const fullTargetInfo = useMemo(() => {
@@ -403,6 +461,8 @@ export default function App() {
           activeSampleId={activeSampleId}
           onSelectSample={handleSelectSample}
           onFileUpload={handleFileUpload}
+          onClearImage={handleClearImage}
+          uploadError={uploadError}
           compareEnabled={compareEnabled}
           onToggleCompare={() => setCompareEnabled((c) => !c)}
           toolMode={toolMode}
@@ -424,6 +484,9 @@ export default function App() {
           printMetrics={printMetrics}
           isProcessingAi={isProcessingAi}
           aiProgressLabel={aiProgressLabel}
+          onOpenExport={() => setExportOpen(true)}
+          onQuickExportPng={() => handleExport('png', printSettings.dpi)}
+          onQuickCutout={handleRunStudioCutout}
         />
 
         <InspectorPanel
